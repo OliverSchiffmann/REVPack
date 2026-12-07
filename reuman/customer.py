@@ -3,10 +3,12 @@ Module for the Customer agents.
 """
 
 from __future__ import annotations
+import math
 from typing import TYPE_CHECKING
 from ._agent import AgentEnum, BaseAgent
 from .states import CustomerStatesEnum
 from .product import ProductEnum, ProductDetails, product_params
+from .collection_strategies import Contract, ContractKind
 
 if TYPE_CHECKING:
     from .world import World
@@ -26,6 +28,7 @@ class Customer(BaseAgent):
     _delivery_step: int
     _end_of_life_step: int
     _active_product: ProductEnum | None
+    _contract: Contract | None  # terms of the product being waited for or used
     _oem: OEM
     _patience_steps: int  # -1 means infinite patience
     _product_lifespan: int
@@ -66,6 +69,7 @@ class Customer(BaseAgent):
         self._delivery_step = -1
         self._end_of_life_step = -1
         self._active_product = None
+        self._contract = None
         super().__init__(id=id, type=AgentEnum.CUSTOMER, world=world)
         self._oem = oem
         # Patience is given in days. -1 means "never gives up" and is kept as-is.
@@ -83,6 +87,20 @@ class Customer(BaseAgent):
         self._lifetime_method = self._customer_config["lifetime_method"]
         self._mean_lifetime_days = self._customer_config["mean_lifetime"]
         self._lifetime_range_days = self._customer_config["lifetime_range"]
+        # Only used by the "weibull" method. .get keeps older scenario files working.
+        self._lifetime_shape = self._customer_config.get("lifetime_shape", 4.0)
+        self._early_failure_share = self._customer_config.get(
+            "early_failure_share", 0.035
+        )
+        if self._lifetime_shape <= 0:
+            raise ValueError(
+                f"lifetime_shape must be > 0. Received: {self._lifetime_shape}"
+            )
+        if not 0 <= self._early_failure_share <= 1:
+            raise ValueError(
+                "early_failure_share must be between 0 and 1. "
+                f"Received: {self._early_failure_share}"
+            )
 
     def next(self, rng):
         """
@@ -120,6 +138,13 @@ class Customer(BaseAgent):
 
     def force_market_entry(self, rng, product: ProductEnum):
         """Called centrally by the World to transition agent out of POTENTIAL_USER state."""
+        if self._oem.supplies_from_stock():
+            # The customer takes whatever the OEM has in stock, so the product
+            # the demand profile picked doesn't matter
+            self._state = CustomerStatesEnum.WANTS_ANY
+            self._active_product = None
+            self.try_and_buy(rng, None)
+            return
         self._state = product_params[product]["wants_state"]
         self._active_product = product
         self.try_and_buy(rng, product)
@@ -146,6 +171,9 @@ class Customer(BaseAgent):
         """
         Handles logic for customers who have lost patience and will take any available product.
         """
+        if self._oem.supplies_from_stock():
+            self.try_and_buy(rng, None)  # the OEM picks from its stock
+            return
         productsToConsider = self._world.get_active_products()
         rng.shuffle(productsToConsider)
         for product in productsToConsider:
@@ -157,6 +185,10 @@ class Customer(BaseAgent):
         """
         Handles logic for customers currently using a product until it reaches end-of-life.
         """
+        contract = self._contract
+        # Pay any per-step fee (e.g. a lease) for every step the product is used
+        if contract is not None and contract.fee_per_step > 0:
+            contract.operator.receive_contract_fee(contract.fee_per_step)
         if self._world.now() >= self._end_of_life_step:
 
             if self._active_product is not None:
@@ -165,23 +197,40 @@ class Customer(BaseAgent):
 
             self._delivery_step = -1
             self._end_of_life_step = -1
+            self._contract = None
             if ProductEnum.R in self._world.get_active_products():
-                if rng.random() < self._core_return_rate:
-                    self._oem.schedule_core_return(self._location)
+                # The core goes back to whoever the contract was with
+                collector = contract.operator if contract is not None else self._oem
+                return_probability = collector.core_return_probability(
+                    contract, self._core_return_rate
+                )
+                if rng.random() < return_probability:
+                    collector.schedule_core_return(self._location, contract)
                 else:
-                    self._oem.record_core_not_collected()
+                    collector.record_core_not_collected()
 
-    def try_and_buy(self, rng, product: ProductEnum):
+    def contract(self) -> Contract | None:
+        """The terms of the product being waited for or used (None if neither)."""
+        return self._contract
+
+    def end_of_life_step(self) -> int:
+        """Step at which the product in use reaches end of life (-1 if not in use)."""
+        return self._end_of_life_step
+
+    def try_and_buy(self, rng, product: ProductEnum | None):
         """
         Attempt to purchase a specified product from the OEM.
 
         Args:
             rng (numpy.random.Generator): Random number generator.
-            product (ProductEnum): The type of product to attempt to buy.
+            product (ProductEnum | None): The type of product to attempt to buy,
+                or None to take whatever the OEM has in stock.
         """
-        purchaseSuccessful = self._oem.request_product(product, self._location)
+        contract = self._oem.request_product(product, self._location)
 
-        if purchaseSuccessful:
+        if contract is not None:
+            self._contract = contract
+            product = contract.product  # the product actually received
             delay = self._oem.get_shipping_delay(self._location)
             if delay == 0:  # checking if delivery is instant
                 self.become_user(rng, product)
@@ -200,7 +249,14 @@ class Customer(BaseAgent):
         """
         Initialises the customer as an active user of the specified product with a random remaining lifespan.
         For creating some existing users at the start of the simulation.
+
+        These units were bought before the simulation (and before any collection
+        strategy), so they are always owned, even when a lease is on: their owners
+        lease only when they replace them.
         """
+        self._contract = Contract(
+            kind=ContractKind.OWNED, operator=self._oem, product=product
+        )
         self.become_user(rng, product)
         # Randomise the remaining lifespan to simulate users who bought the product at some point in the past
         if self._product_lifespan > 1:
@@ -220,19 +276,28 @@ class Customer(BaseAgent):
         self._active_product = product
         self._delivery_step = -1
         self._end_of_patience_step = -1
+        # Users who never went through try_and_buy (e.g. starting customers) still need terms
+        if self._contract is None:
+            self._contract = self._oem.contract_for(product)
 
-        if self._lifetime_method == "uniform":
-            lifespan = self.get_uniform_lifetime(rng)
-        elif self._lifetime_method == "weibull":
-            lifespan = self.get_weibull_lifetime(rng)
-        elif self._lifetime_method == "triangular":
-            lifespan = self.get_triangular_lifetime(rng)
+        if self._contract.term_steps is not None:
+            # A fixed-term contract (e.g. a lease) sets the end of life, not the drawn lifetime
+            lifespan_steps = self._contract.term_steps
         else:
-            raise ValueError(f"Unknown lifetime method: {self._lifetime_method}")
+            if self._lifetime_method == "uniform":
+                lifespan = self.get_uniform_lifetime(rng)
+            elif self._lifetime_method == "weibull":
+                lifespan = self.get_weibull_lifetime(rng)
+            elif self._lifetime_method == "triangular":
+                lifespan = self.get_triangular_lifetime(rng)
+            else:
+                raise ValueError(f"Unknown lifetime method: {self._lifetime_method}")
 
-        # Lifetimes are drawn in days, then converted. At least 1 step: a product
-        # that is bought is always used for some time before it reaches end of life.
-        lifespan_steps = max(1, self._world.time_converter().days_to_steps(lifespan))
+            # Lifetimes are drawn in days, then converted. At least 1 step: a product
+            # that is bought is always used for some time before it reaches end of life.
+            lifespan_steps = max(
+                1, self._world.time_converter().days_to_steps(lifespan)
+            )
         self._product_lifespan = lifespan_steps
         self._end_of_life_step = self._world.now() + lifespan_steps
 
@@ -286,13 +351,14 @@ class Customer(BaseAgent):
         lifespan_mean = self._mean_lifetime_days
 
         # Set up the Weibull parameters for the two halves (early failure and wear-out)
-        defect_rate = 0.035  # 3.5% chance of early failure
+        defect_rate = self._early_failure_share  # chance of early failure
         early_shape = 0.8  # Distribution shape (steep)
         early_scale = 0.5  # Dies very quickly
-        normal_shape = 4.0  # Regular wear-out shape
+        normal_shape = self._lifetime_shape  # wear-out shape
 
-        # For a Weibull with shape=4.0, Mean ≈ Scale * 0.906
-        normal_scale = lifespan_mean / 0.906
+        # The mean of a Weibull is scale * Gamma(1 + 1/shape), so this scale gives
+        # the requested mean (Gamma(1.25) = 0.906 for the old fixed shape of 4)
+        normal_scale = lifespan_mean / math.gamma(1 + 1 / normal_shape)
 
         if rng.random() < defect_rate:
             raw_lifespan = rng.weibull(early_shape) * early_scale
